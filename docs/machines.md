@@ -15,6 +15,8 @@ corpus.
 | `aimax395` | AMD Ryzen AI MAX+ 395, Windows 11 x86-64 | the Windows build and tests (`tools/win`) |
 | `aimax395b` | AMD Ryzen AI MAX+ 395 (Zen 5), linux x86-64 | the x86 exactness gate, guard-page runs and compiler differentials while `tr9970x` is unreachable (from 0.3.1); untimed: no speed cell names it |
 | `r7950x3d` | AMD Ryzen 9 7950X3D (Zen 4), linux x86-64 | the x86 fuzzing leg (docs/fuzz.md) while `tr9970x` is unreachable; untimed: one CCD carries the 3D V-cache, so its two halves do not share an L3 size |
+| `e52683v3` | Intel Xeon E5-2683 v3 (Haswell), two sockets, linux x86-64 | x86 avx2 timing for fresh-text tokenization: the one-thread speed cells and the 16 MiB `toks_par` document, upstream beside the change |
+| `r75800h` | AMD Ryzen 7 5800H (Zen 3), linux x86-64 | the same avx2 timing on a second x86 core design |
 
 Two units of one chipset are the same hardware; the key says which box a number came from so that two runs can be
 told apart, not because the boxes differ. A developer laptop is not a receipt host: compiles and unit tests
@@ -68,6 +70,22 @@ that finish in seconds run there, everything else runs on the machines above.
 - Linux x86-64 (glibc 2.39); clang 21.1.8 (the same tarball), uv, make, rsync.
 - The x86 fuzzing leg while `tr9970x` is unreachable (docs/fuzz.md). Untimed: one CCD carries the 3D V-cache (96 MB
   L3) and the other 32 MB, so a pinned core's cache depends on which half it landed on; nothing timed runs there.
+
+### Intel Xeon E5-2683 v3 (Haswell): `e52683v3`
+
+- 2 sockets × 14 cores / 56 threads (SMT sibling = cpu + 28), 2 NUMA nodes, 251 GB; 256 KiB L2 per core, 35 MiB L3
+  per socket; 4 KiB pages (THP madvise); avx2 and bmi2, no avx-512, so toks binds its avx2 tier.
+- Linux x86-64; clang 21.1.8 (the official LLVM release tarball).
+- Timed runs pin cpu 16 with `taskset` (`PINCPU=16`, `TOKS_TIER=avx2`); the `toks_par` document uses cpus
+  16,18,20,22,24,26,14,12 (one socket, siblings idle). The box is shared: its load is recorded with every number.
+
+### AMD Ryzen 7 5800H (Zen 3): `r75800h`
+
+- 8 cores / 16 threads (SMT sibling = cpu + 1), 12 GB; 512 KiB L2 per core, one 16 MiB L3; 4 KiB pages (THP
+  madvise); avx2 and bmi2, no avx-512, so toks binds its avx2 tier.
+- Linux x86-64; clang 21.1.8 (the official LLVM release tarball).
+- Timed runs pin cpu 0 with `taskset`; the `toks_par` document uses cpus 0,2,4,6,8,10,12,14 (siblings idle). A
+  laptop part: its load is recorded with every number.
 
 ## Etiquette on shared machines
 

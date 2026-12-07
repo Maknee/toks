@@ -49,6 +49,9 @@ uint64_t toks_k5_encode_c(const toks_tables *t, toks_k5_args *a)
                 if (warm && bucket != NULL) {              /* a warm scratch: the static answer fills too */
                     uint32_t val[4];
                     memcpy(val, v, 16);
+#if TOKS_HAVE_K5_AVX2
+                    val[1] &= TOKS_ID_MASK;               /* the persistent slot never inherits model metadata */
+#endif
                     val[2] |= (uint32_t)tw;                /* static vals hold 0 in the tag bits */
                     val[3] |= (uint32_t)(tw >> 32);
                     bpe_cache_fill(bucket, k, val);

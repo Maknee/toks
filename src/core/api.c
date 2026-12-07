@@ -1,5 +1,14 @@
 /* api.c: the per-call driver of include/toks.h (docs/notes/c-core.md §api.c.1) */
 #include "kernels.h"
+#if TOKS_HAVE_K5_AVX2
+#define TOKS_AVX2_BOUNDARY_SCRATCH 1
+#define TOKS_ONE_SLOT_PACKAGE 1
+#define TOKS_COMPACT_FIXED_SLOTS 8192u
+#define TOKS_FRESH_PRIVATE_BYTES 16384u
+#define TOKS_AVX2_MASKS 1
+#define TOKS_AVX2_SCRATCH 1
+#include "avx2_fresh.h"
+#endif
 #include "cpu.h"
 #include "norm.h"
 #include "../gen/norm_nfc.h"
@@ -36,13 +45,23 @@ uint64_t toks_scratch_bytes(const toks_ctx *ctx, uint64_t max_len, uint32_t flag
     n = toks_scr_cache_ok(n) ? n : 0u;
     if (max_len > TOKS_MAX_TEXT) { max_len = TOKS_MAX_TEXT; }
     /* no ctx: the largest layout (the norm region, the memo, and wordpiece's pieces + copies) */
+#if !TOKS_HAVE_K5_AVX2
     return ctx != NULL ? toks_scratch_size(max_len, scr_x(ctx), n) + scr_memo(ctx, flags) + ctx->scr_extra
                        : toks_scratch_size(max_len, TOKS_NFKC_X, n) + toks_scr_memo_bytes(flags) + TOKS_WP_SCR_EXTRA;
+#else
+    return compact_tail_bytes(ctx) + (ctx != NULL ? toks_scratch_size(max_len, scr_x(ctx), n) + scr_memo(ctx, flags) + ctx->scr_extra
+                       : toks_scratch_size(max_len, TOKS_NFKC_X, n) + toks_scr_memo_bytes(flags) + TOKS_WP_SCR_EXTRA);
+#endif
 }
 
 int64_t toks_scratch_init(const toks_ctx *ctx, void *scr, uint64_t bytes, uint32_t flags)
 {
     if (ctx == NULL || (scr == NULL && bytes != 0u)) { return TOKS_E_ARG; }
+#if TOKS_HAVE_K5_AVX2
+    uint64_t tail_bytes = compact_tail_bytes(ctx);
+    if (bytes < tail_bytes) return TOKS_E_SCRATCH;
+    bytes -= tail_bytes;
+#endif
     uint64_t n = toks_scr_cache_mib(flags);             /* the piece caches (core.h) */
     if ((flags & ~(TOKS_SCRATCH_MEMO_MIB(0xFFFu) | TOKS_SCRATCH_CACHE_MIB(0xFFu))) != 0u || !toks_scr_cache_ok(n)) {
         return TOKS_E_ARG;
@@ -67,7 +86,11 @@ int64_t toks_scratch_init(const toks_ctx *ctx, void *scr, uint64_t bytes, uint32
     SCR_DEFINED(h, sizeof *h);    /* the test below reads a caller's buffer on purpose: sound (garbage that passes it
                                      names this buffer, whose caches then hold only older epochs), never UB (no trap
                                      values), and MSan is told so */
+#if !TOKS_HAVE_K5_AVX2
     if (h->magic == TOKS_SCRATCH_MAGIC && h->base == base && h->bytes == bytes && h->off_cache == a + TOKS_SCR_FIXED &&
+#else
+    if (h->magic == compact_init_magic(ctx) && h->base == base && h->bytes == bytes && h->off_cache == a + TOKS_SCR_FIXED &&
+#endif
         h->cache_mib == n && h->off_work == h->off_cache + toks_scr_caches(n) + memo && h->epoch >= 1u &&
         h->epoch < (uint64_t)TOKS_TAG_MAX && (n == 0u || (h->long_gen >= 1u && h->long_gen < 0xFFFFFFFFu)) &&
         (h->off_long != 0u) == (n != 0u && ctx->spm == NULL)) {   /* the long region: K5's, or spm buckets */
@@ -75,7 +98,11 @@ int64_t toks_scratch_init(const toks_ctx *ctx, void *scr, uint64_t bytes, uint32
         gen = h->long_gen + 1u;
     }
     memset(h, 0, sizeof *h);                             /* the counters line starts at 0 */
+#if !TOKS_HAVE_K5_AVX2
     h->magic = TOKS_SCRATCH_MAGIC;
+#else
+    h->magic = compact_init_magic(ctx);
+#endif
     h->identity = ctx->identity;
     h->base = base;
     h->bytes = bytes;
@@ -90,6 +117,9 @@ int64_t toks_scratch_init(const toks_ctx *ctx, void *scr, uint64_t bytes, uint32
     toks_scr_carved(ctx, h);                            /* the guard build's regions (core.h toks_scr_p) */
     if (epoch == 0u && n != 0u) { toks_plat_hint_huge(s0 + h->off_cache, toks_scr_caches(n)); }   /* before the touch */
     if (epoch == 0u) {
+#if TOKS_HAVE_K5_AVX2
+        if (tail_bytes) compact_initialize(s0+bytes);
+#endif
         toks_scr_zero(h, s0 + h->off_cache, h->off_long != 0u ? toks_scr_short(n) + toks_scr_long_buckets(n) : toks_scr_caches(n));
     }
     if (memo != 0u) {                                   /* its header (first init: and slots; the ring is read only
@@ -107,10 +137,22 @@ static toks_scratch *scratch_get(const toks_ctx *ctx, void *scr, uint64_t len)
     if (scr == NULL) { return NULL; }
     uint64_t base = (uint64_t)(uintptr_t)scr;
     toks_scratch *h = toks_scr_header(scr);
+#if !TOKS_HAVE_K5_AVX2
     if (h->magic != TOKS_SCRATCH_MAGIC || h->identity != ctx->identity || h->base != base ||
+#else
+    if ((h->magic != TOKS_SCRATCH_MAGIC && h->magic != TOKS_SLOT_MAGIC && h->magic != TOKS_COMPACT_MAGIC) || h->identity != ctx->identity || h->base != base ||
+#endif
         len > h->max_len) {
         return NULL;
     }
+#if TOKS_HAVE_K5_AVX2
+    /* A scratch from an earlier build can carry the same model identity and a smaller work region. */
+    if (ctx->scr_extra == TOKS_AVX2_BOUNDARY_BYTES &&
+        h->off_bounce != h->off_work + toks_scr_work(toks_scr_tmax(h->max_len, scr_x(ctx))) + TOKS_AVX2_BOUNDARY_BYTES) {
+        return NULL;
+    }
+    if ((h->magic == TOKS_SLOT_MAGIC || h->magic == TOKS_COMPACT_MAGIC) && !slot_eligible(ctx)) slot_restore_grouped(h);
+#endif
     return h;
 }
 
@@ -126,13 +168,23 @@ static void emit1(emit *e, uint32_t v)
 }
 
 /* K5 over the pieces text[start, ends[0]), [ends[0], ends[1]), ... (n >= 1) into out or the bounce (kernels.md §7) */
+#if !TOKS_HAVE_K5_AVX2
 static void k5_run(const toks_ctx *ctx, toks_scratch *h, const uint8_t *text, uint64_t len, const uint32_t *ends,
                    uint64_t n, uint64_t start, emit *e)
+#else
+static void k5_run_with_last(const toks_ctx *ctx, toks_scratch *h, const uint8_t *text, uint64_t len, const uint32_t *ends,
+                   uint64_t n, uint64_t start, uint64_t last, int masks, emit *e)
+#endif
 {
     uint8_t *s = (uint8_t *)(uintptr_t)h->base;
     uint64_t left = (e->n < e->cap) ? e->cap - e->n : 0u;
+#if !TOKS_HAVE_K5_AVX2
     int direct = left >= (ends[n - 1u] - start) + 4u;
+#else
+    int direct = left >= (last - start) + 4u;
+#endif
     uint32_t *bounce = (uint32_t *)(void *)toks_scr_p(h, s + h->off_bounce);
+#if !TOKS_HAVE_K5_AVX2
     toks_k5_args k;
     k.text = text;
     k.len = len;
@@ -142,8 +194,21 @@ static void k5_run(const toks_ctx *ctx, toks_scratch *h, const uint8_t *text, ui
     k.out = direct ? e->out + e->n : bounce;
     k.room = direct ? left : toks_scr_tmax(h->max_len, scr_x(ctx)) + 4u;   /* the bounce (core.h) */
     k.n_out = 0u;
+#else
+    toks_compact_request request;
+    toks_k5_args *k = &request.call;
+    k->text = text;
+    k->len = len;
+    k->ends = ends;
+    k->n = n;
+    k->start = start;
+    k->out = direct ? e->out + e->n : bounce;
+    k->room = direct ? left : toks_scr_tmax(h->max_len, scr_x(ctx)) + 4u;   /* the bounce (core.h) */
+    k->n_out = 0u;
+#endif
     /* a warm scratch (K5's test, kernels.md §6) gets the whole short cache and the long one, a fresh one 2 MiB */
     int warm = h->hits_static + h->hits_cache + h->misses >= TOKS_K5_WARM;
+#if !TOKS_HAVE_K5_AVX2
     k.cache = toks_scr_p(h, s + h->off_cache);
     k.cache_mask = TOKS_TEST_DEGEN((warm ? toks_scr_short(h->cache_mib) : TOKS_CACHE_BYTES) / TOKS_BUCKET - 1u);
     k.work = toks_scr_p(h, s + h->off_work);
@@ -152,14 +217,48 @@ static void k5_run(const toks_ctx *ctx, toks_scratch *h, const uint8_t *text, ui
     k.hits_cache = h->hits_cache;
     k.misses = h->misses;
     k.cache_tag = h->epoch;                     /* entries of earlier epochs are misses (kernels.md §7) */
+#else
+    k->cache = toks_scr_p(h, s + h->off_cache);
+    k->cache_mask = TOKS_TEST_DEGEN((warm ? toks_scr_short(h->cache_mib) : TOKS_CACHE_BYTES) / TOKS_BUCKET - 1u);
+#ifdef TOKS_FRESH_PRIVATE_BYTES
+    if (h->magic == TOKS_COMPACT_MAGIC && masks && !warm)
+        k->cache_mask = TOKS_TEST_DEGEN(TOKS_FRESH_PRIVATE_BYTES / TOKS_BUCKET - 1u);
+#endif
+    k->work = toks_scr_p(h, s + h->off_work);
+    k->work_bytes = h->off_bounce - h->off_work - ctx->scr_extra;   /* the generic engine's lists follow (gen.c) */
+    k->hits_static = h->hits_static;             /* in-out: K5 adds this round's counts */
+    k->hits_cache = h->hits_cache;
+    k->misses = h->misses;
+    k->cache_tag = h->epoch;                     /* entries of earlier epochs are misses (kernels.md §7) */
+#endif
     uint64_t nb = toks_scr_long_buckets(h->cache_mib);  /* the long cache: pointers and sizes from the header */
     toks_lcache lc = { toks_scr_p(h, s + h->off_long), toks_scr_p(h, s + h->off_long + nb), TOKS_TEST_DEGEN(nb / TOKS_BUCKET - 1u),
                        toks_scr_long_arena(h->cache_mib), h->long_pos, h->long_gen, 0u, 0u };
+#if !TOKS_HAVE_K5_AVX2
     k.lcache = h->off_long != 0u && warm ? &lc : NULL;
     uint64_t m = toks_k5(&ctx->t, &k, ctx->tier);
     h->hits_static = k.hits_static;
     h->hits_cache = k.hits_cache;
     h->misses = k.misses;
+#else
+    k->lcache = h->off_long != 0u && warm ? &lc : NULL;
+    uint64_t m;
+    if (h->magic == TOKS_COMPACT_MAGIC && masks && warm) {
+        request.workspace = compact_prepare(s+h->bytes, h->epoch, toks_compact_slots);
+        m = toks_encode_bounded_batch(&ctx->t, k, toks_compact_slots-1u, last);
+    } else if (h->magic == TOKS_SLOT_MAGIC || h->magic == TOKS_COMPACT_MAGIC) {
+        m = slot_interleaved_encode(&ctx->t,k,masks,warm);
+    } else if (masks && warm) {
+        m = toks_avx2_warm_masks(&ctx->t, k);
+    } else if (masks) {
+        m = toks_avx2_mask_dictionary(&ctx->t, k);
+    } else {
+        m = toks_k5(&ctx->t, k, ctx->tier);
+    }
+    h->hits_static = k->hits_static;
+    h->hits_cache = k->hits_cache;
+    h->misses = k->misses;
+#endif
     h->long_pos = lc.pos;
     h->long_gen = lc.gen;
     if (!direct && left != 0u) {
@@ -168,6 +267,17 @@ static void k5_run(const toks_ctx *ctx, toks_scratch *h, const uint8_t *text, ui
     e->n += m;
 }
 
+#if TOKS_HAVE_K5_AVX2
+static void k5_run(const toks_ctx *ctx, toks_scratch *h, const uint8_t *text, uint64_t len, const uint32_t *ends,
+                   uint64_t n, uint64_t start, emit *e)
+{
+    k5_run_with_last(ctx, h, text, len, ends, n, start, ends[n - 1u], 0, e);
+}
+
+#define TOKS_AVX2_BATCH 1
+#include "avx2_fresh.h"
+
+#endif
 static int dropped(const toks_ctx *ctx, uint8_t c) { return (ctx->drop[c >> 3] >> (c & 7u)) & 1u; }
 
 static int any_dropped(const toks_ctx *ctx, const uint8_t *p, uint64_t n)
@@ -250,6 +360,13 @@ static void run_text(const toks_ctx *ctx, toks_scratch *h, const uint8_t *seg, u
     uint32_t tier = (ctx->t.flags & TOKS_TF_TWIN) != 0u ? TOKS_TIER_SCALAR : ctx->tier;   /* layout.h TOKS_TF_TWIN */
     while (pos < len) {                     /* bound: len; every round covers >= 1 byte (K3 contract) */
         uint64_t n, end;
+#if TOKS_HAVE_K5_AVX2
+        if (ids && tier == TOKS_TIER_AVX2 && ctx->t.tmpl == TOKS_TMPL_CL100K &&
+            ctx->scr_extra == TOKS_AVX2_BOUNDARY_BYTES && !ctx->has_drop && len - pos >= 64u) {
+            pos = boundary_round(ctx, h, seg, len, pos, ends, e, 2u);
+            continue;
+        }
+#endif
         if (ctx->t.tmpl != TOKS_TMPL_NONE) {   /* cl100k, o200k or dsv3: the template's K3 */
             toks_k3_args k;
             k.text = seg;
@@ -440,6 +557,16 @@ static void run_cuts(const toks_ctx *ctx, toks_scratch *h, const uint8_t *t, uin
 
 /* the segment memo (SPEC §6, kernels.md §7 "the segment memo"; docs/notes/c-core.md §api.c.4) */
 #define MEMO_MIN 256u                                   /* the shortest segment recorded */
+#if TOKS_HAVE_K5_AVX2
+/* This bit certifies the phase-0 scanner emitted the entire request as one gap.
+ * Flags, token mode and document position remain part of the memo key. */
+#define MEMO_WHOLE_GAP UINT32_C(0x80000000)
+
+static uint32_t memo_key(uint32_t flags, uint32_t mode, int at_start, int cut)
+{
+    return flags | (uint32_t)at_start << 8 | (uint32_t)cut << 9 | mode << 10;
+}
+#endif
 typedef struct memo_rec { uint64_t hash, pos; uint32_t key, n_ids, len, epoch; } memo_rec;   /* a slot; a record's head */
 static inline uint64_t memo_ring(uint64_t mb) { return mb - 64u - (mb >> 5); }
 static inline uint64_t memo_need(uint64_t n, uint64_t k) { return (32u + ((n + 7u) & ~7ull) + 4u * k + 63u) & ~63ull; }
@@ -459,7 +586,11 @@ static memo_rec *memo_way(memo_rec *st, uint64_t hash, uint32_t key, uint64_t n,
 {
     int mark[2];
     for (uint32_t w = 0; w < 2u; w++) {                 /* bound: 2 ways */
+#if !TOKS_HAVE_K5_AVX2
         if (st[w].hash == hash && st[w].key == key && st[w].len == n &&
+#else
+        if (st[w].hash == hash && ((st[w].key ^ key) & ~MEMO_WHOLE_GAP) == 0u && st[w].len == n &&
+#endif
             (rec != 0 || st[w].n_ids == UINT32_MAX || st[w].epoch != epoch)) {
             return &st[w];
         }
@@ -502,24 +633,50 @@ static int memo_get(uint8_t *m, uint64_t mb, uint32_t epoch, const uint8_t *g, u
     uint64_t ring = memo_ring(mb);
     toks_memo_head *hd = (toks_memo_head *)(void *)m;
     memo_rec *st = memo_set(m, mb, hash), *s = NULL;
+#if !TOKS_HAVE_K5_AVX2
     hd->probes++;
+#else
+    /* Without a mark pointer this is a speculative whole-request lookup.
+     * Count it only on a hit. Ordinary segment lookups can use either record. */
+    uint32_t mask = mk == NULL ? UINT32_MAX : ~MEMO_WHOLE_GAP;
+    hd->probes += mk != NULL;
+#endif
     for (uint32_t w = 0; w < 2u && s == NULL; w++) {    /* bound: 2 ways */
+#if !TOKS_HAVE_K5_AVX2
         if (st[w].hash == hash && st[w].epoch == epoch && st[w].key == key && st[w].len == n) { s = &st[w]; }
+#else
+        if (st[w].hash == hash && st[w].epoch == epoch && ((st[w].key ^ key) & mask) == 0u && st[w].len == n) {
+            s = &st[w];
+        }
+#endif
     }
     if (s == NULL) { return 0; }
     if (s->n_ids == UINT32_MAX) {                       /* a mark: a sight not recorded */
+#if TOKS_HAVE_K5_AVX2
+        if (mk == NULL) { return 0; }
+#endif
         *mk = s;
         return 2;
     }
     if (hd->pos - s->pos > ring || s->pos % ring + memo_need(n, s->n_ids) > ring) { return 0; }
     if (memcmp(memo_at(m, mb, s->pos % ring) + 1, g, (size_t)n) != 0) {
+#if !TOKS_HAVE_K5_AVX2
         hd->differ++;
+#else
+        hd->differ += mk != NULL;
+#endif
         return 0;
     }
     uint64_t left = e->n < e->cap ? e->cap - e->n : 0u, k = s->n_ids;
     if (left != 0u) { toks_cpy(e->out + e->n, (uint8_t *)(memo_at(m, mb, s->pos % ring) + 1) + ((n + 7u) & ~7ull),
                                4u * (left < k ? left : k)); }
     e->n += k;
+#if TOKS_HAVE_K5_AVX2
+    hd->probes += mk == NULL;
+    if (mk != NULL && (key & MEMO_WHOLE_GAP) != 0u) {
+        s->key |= MEMO_WHOLE_GAP;                      /* this scan certified an existing record */
+    }
+#endif
     hd->hits++, hd->drought = 0u, hd->vpos += memo_need(n, k), hd->run = 0u;
     return 1;
 }
@@ -563,7 +720,11 @@ static int64_t run_seg(const toks_ctx *ctx, toks_scratch *h, const uint8_t *g, u
 {
     uint64_t mb = 0u, hash = 0u, n0 = e->n;
     uint8_t *m = ids != 0 && n >= MEMO_MIN ? toks_scr_memo(h, &mb) : NULL;
+#if !TOKS_HAVE_K5_AVX2
     uint32_t key = flags | (uint32_t)at_start << 8 | (uint32_t)cut << 9 | mode << 10;
+#else
+    uint32_t key = memo_key(flags, mode, at_start, cut);
+#endif
     int got = 0;
     memo_rec *mk = NULL;                                /* got 2: the mark's slot */
     if (m != NULL) {
@@ -639,8 +800,24 @@ static int64_t run(const toks_ctx *ctx, const void *text_v, uint64_t len, uint32
     if (pp) {
         for (uint32_t i = 0u; i < ctx->n_pp_prefix; i++) { emit1(&e, ctx->pp_ids[i]); }  /* bound: 64 */
     }
+#if !TOKS_HAVE_K5_AVX2
     if (ctx->cut_run != 0u) {                           /* a tiktoken wrapper (config.h cut_run) */
         if (mode == TOKS_ADDED_ALL && (ctx->t.add_phases & 1u) != 0u) {
+#else
+    int cut = ctx->cut_run != 0u;
+    int scan = cut ? mode == TOKS_ADDED_ALL && (ctx->t.add_phases & 1u) != 0u :
+                     mode != TOKS_ADDED_NONE && ctx->t.add_n != 0u &&
+                     (mode != TOKS_ADDED_NONSPECIAL || ctx->n_nonspecial != 0u);
+    if (pos0 != 0u && scan && len >= MEMO_MIN) {
+        uint64_t hash = memo_hash(text, len, h->identity);
+        uint32_t key = memo_key(flags | MEMO_WHOLE_GAP, mode, !cont, cut);
+        if (memo_get(memo, mb, (uint32_t)h->epoch, text, len, key, hash, &e, NULL) == 1) {
+            goto postprocess;
+        }
+    }
+    if (cut) {
+        if (scan) {
+#endif
             toks_seg_iter it;                           /* transformers' trie, then each gap cut */
             toks_seg_out u;
             toks_seg_begin(&it, &ctx->t, TOKS_ADDED_ALL, 0u, ctx->tier, text, len);
@@ -648,15 +825,24 @@ static int64_t run(const toks_ctx *ctx, const void *text_v, uint64_t len, uint32
                 if (u.kind == TOKS_SEG_TOKEN) {
                     emit1(&e, ids ? u.id : (uint32_t)u.end);
                 } else {                                /* specials (mode ALL) */
+#if !TOKS_HAVE_K5_AVX2
                     (void)run_seg(ctx, h, text + u.start, u.end - u.start, u.start, flags, mode, &e, ids,
+#else
+                    uint32_t key_flags = flags | (u.start == 0u && u.end == len ? MEMO_WHOLE_GAP : 0u);
+                    (void)run_seg(ctx, h, text + u.start, u.end - u.start, u.start, key_flags, mode, &e, ids,
+#endif
                                   !cont && u.start == 0u, 1);
                 }
             }
         } else {                                        /* NONSPECIAL, NONE: the whole text cut */
             (void)run_seg(ctx, h, text, len, 0u, flags, mode, &e, ids, !cont, 1);
         }
+#if !TOKS_HAVE_K5_AVX2
     } else if (mode == TOKS_ADDED_NONE || ctx->t.add_n == 0u ||
                (mode == TOKS_ADDED_NONSPECIAL && ctx->n_nonspecial == 0u)) {
+#else
+    } else if (!scan) {
+#endif
         int64_t r = run_seg(ctx, h, text, len, 0u, flags, TOKS_ADDED_NONE, &e, ids, !cont, 0);   /* no token can match */
         if (r < 0) { return r; }
     } else {
@@ -671,7 +857,12 @@ static int64_t run(const toks_ctx *ctx, const void *text_v, uint64_t len, uint32
                 e_nb = s_nb + (u.end - u.start);
                 emit1(&e, ids ? u.id : (uint32_t)e_nb);
             } else {
+#if !TOKS_HAVE_K5_AVX2
                 int64_t r = run_seg(ctx, h, text + u.start, u.end - u.start, s_nb, flags, mode, &e, ids,
+#else
+                uint32_t key_flags = flags | (u.start == 0u && u.end == len ? MEMO_WHOLE_GAP : 0u);
+                int64_t r = run_seg(ctx, h, text + u.start, u.end - u.start, s_nb, key_flags, mode, &e, ids,
+#endif
                                     !cont && u.start == 0u, 0);
                 if (r < 0) { return r; }
                 e_nb = s_nb + (uint64_t)r;
@@ -679,6 +870,9 @@ static int64_t run(const toks_ctx *ctx, const void *text_v, uint64_t len, uint32
             if (u.end >= re) { re = u.end; nb = e_nb; }
         }
     }
+#if TOKS_HAVE_K5_AVX2
+postprocess:
+#endif
     /* hf encode(): the text's ids cut to max_length minus the template's (Right; config.c trunc_check), whole
      * documents, then padded; a call opts out of either (TOKS_NO_TRUNCATE, TOKS_NO_PAD: no_truncation, no_padding) */
     if (ids != 0 && !cont && ctx->o.trunc_on && (flags & TOKS_NO_TRUNCATE) == 0u) {
