@@ -5,10 +5,29 @@
 #include "spm.h"
 #include "tiktoken.h"
 #include "wp.h"
+#if TOKS_HAVE_K5_AVX2
+#define TOKS_OPT_XEON 1
+#define TOKS_HSW_BOUNDARY_SCRATCH 1
+#define TOKS_ORDER_POSITION_BITS 7
+#define TOKS_HSW_LOAD 1
+#include "../haswell/haswell.h"
+#define TOKS_FIXED_RANK_BOUND
+#define TOKS_HSW_LOAD_RANKS 1
+#include "../haswell/haswell.h"
+#ifdef TOKS_HSW_BOUNDARY_SCRATCH
+#define TOKS_HSW_MASKS 1
+#include "../haswell/haswell.h"
+_Static_assert(TOKS_HSW_BOUNDARY_BYTES <= TOKS_WP_SCR_EXTRA, "fits the default scratch size bound");
+#endif
+#endif
 
 static void ctx_free(toks_ctx *c)
 {
     if (c == NULL) { return; }
+#if TOKS_HAVE_K5_AVX2
+    toks_hsw_cut_free(c);
+    rank_tags_free(c);
+#endif
     toks_dec_free(c);
     toks_tab_free(c->mem_tables, c->mem_tables_len);
     toks_tab_free(c->mem_bpe, c->mem_bpe_len);
@@ -157,6 +176,16 @@ static int64_t build_cfg(toks_ctx *c, const toks_config *cfg, toks_arena *par, c
     r = pick_tier(o != NULL ? o->tier : TOKS_TIER_AUTO, c->cpu_features, why);
     if (r < 0) { return r; }
     c->tier = (uint32_t)r;
+#if TOKS_HAVE_K5_AVX2
+    toks_hsw_cut_init(c);
+    rank_tags_init(c);
+#ifdef TOKS_HSW_BOUNDARY_SCRATCH
+    if (c->t.tmpl == TOKS_TMPL_CL100K && !c->has_drop &&
+        (c->t.flags & TOKS_TF_TWIN) == 0u && c->spm == NULL && c->uni == NULL && c->wp == NULL && c->scr_extra == 0u) {
+        c->scr_extra = TOKS_HSW_BOUNDARY_BYTES;
+    }
+#endif
+#endif
     if (c->spm != NULL && c->tier != TOKS_TIER_SCALAR) { c->t.flags |= TOKS_TF_ASM_MERGE; }
     return 0;
 }

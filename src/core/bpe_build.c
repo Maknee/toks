@@ -1,6 +1,14 @@
 /* bpe_build.c: the byte-level bpe tables of layout.h built from a toks_config (docs/notes/c-core.md §bpe_build.c.1) */
 #include "bpe.h"
 #include "kernels.h"
+#if TOKS_HAVE_K5_AVX2
+#define TOKS_WORD_OVERFLOW_MARKS 1
+#define TOKS_OPT_WORD_SCALE 4
+#ifdef TOKS_WORD_OVERFLOW_MARKS
+#define TOKS_HSW_BUILD 1
+#include "../haswell/haswell.h"
+#endif
+#endif
 #include "../gen/dict.h"
 
 /* ---- sizing (shared by the builder and the estimate) --------------------------------------------- */
@@ -18,7 +26,12 @@ static uint64_t vhash_slots(uint64_t n_tokens)             /* load < 0.5 */
 
 static uint64_t words_buckets(uint64_t n_keys)             /* 2 ways each */
 {
+#if !TOKS_HAVE_K5_AVX2
     return bpe_pow2(n_keys / 2u + 1u);
+#else
+    /* Both the arena estimate and the actual allocation use this count. */
+    return bpe_pow2(n_keys / 2u + 1u) * TOKS_OPT_WORD_SCALE;
+#endif
 }
 
 /* the premerge table's size for nblk blocks (0: no table) */
@@ -508,6 +521,11 @@ int64_t toks_bpe_build(toks_tables *t, toks_arena *ar, const toks_config *cfg)
             bpe_val_pack_tag(val, ids, (uint32_t)n, 0u);
             placed += (uint64_t)bpe_words_put(words, wb - 1u, h, k, val);
         }
+#if TOKS_HAVE_K5_AVX2
+#ifdef TOKS_WORD_OVERFLOW_MARKS
+        mark_word_overflow(words, wb);
+#endif
+#endif
         if (cfg->ignore_merges != 0u && unseated == 0u) { t->flags |= TOKS_TF_PROBE_LONG | (ascii != 0u ? TOKS_TF_PROBE_ASCII : 0u); }
     }
     return 0;
